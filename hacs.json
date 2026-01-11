@@ -1,0 +1,6 @@
+{
+  "name": "LockMaster Card",
+  "render_readme": true,
+  "filename": "lockmaster-card.js",
+  "homeassistant": "2023.1.0"
+}
