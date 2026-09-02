@@ -18,7 +18,23 @@ class LockMasterCard extends HTMLElement {
   }
 
   set hass(hass) {
+    const previous = this._hass;
     this._hass = hass;
+
+    // Home Assistant calls this setter on EVERY state change of EVERY entity,
+    // which on a busy instance is hundreds of times a second. This card only
+    // displays one entity, so ignore updates that cannot affect it. HA reuses
+    // the same state object when an entity has not changed, so identity is a
+    // valid (and cheap) comparison here.
+    const entityId = this._config?.entity;
+    if (
+      previous &&
+      entityId &&
+      previous.states[entityId] === hass?.states[entityId]
+    ) {
+      return;
+    }
+
     // Only re-render if we're not in the middle of editing or interacting
     if (!this._formDirty && !this._interacting) {
       this._render();
@@ -196,11 +212,53 @@ class LockMasterCard extends HTMLElement {
 
   _toggleShowPin() {
     this._showPin = !this._showPin;
-    this._render();
+
+    // Deliberately not calling _render(): a full rebuild would drop focus and the
+    // caret while the user is mid-PIN, which is the bug this change exists to fix.
+    // The block is created and removed rather than hidden with CSS so the PIN is
+    // never sitting in the DOM while it is supposed to be concealed.
+    const btn = this.shadowRoot.getElementById('btn-show-pin');
+    if (btn) btn.textContent = `${this._showPin ? 'Hide' : 'Show'} PIN`;
+
+    const existing = this.shadowRoot.querySelector('.current-pin');
+    if (!this._showPin) {
+      if (existing) existing.remove();
+      return;
+    }
+    if (existing) return;
+
+    const pinGroup = this.shadowRoot.querySelector('.pin-group');
+    if (!pinGroup) return;
+
+    const user = this._getSelectedUser();
+    const pin = user?.pin || '000';
+    const hasValidPin = pin && pin !== '000';
+
+    const wrapper = document.createElement('div');
+    wrapper.className = 'current-pin';
+    const label = document.createElement('span');
+    label.className = 'pin-label';
+    label.textContent = 'Current PIN:';
+    const value = document.createElement('span');
+    value.className = hasValidPin ? 'pin-value' : 'no-pin';
+    // textContent, not innerHTML: the PIN comes from device data and is never
+    // treated as markup.
+    value.textContent = hasValidPin ? pin : 'No PIN set';
+    wrapper.append(label, value);
+    pinGroup.insertAdjacentElement('afterend', wrapper);
   }
 
   _render() {
     if (!this._hass || !this._config) return;
+
+    // _render() replaces shadowRoot.innerHTML wholesale, which destroys whatever
+    // the user is currently typing in. Remember where the caret was so it can be
+    // put back afterwards; without this a re-render mid-edit drops focus and the
+    // keystroke in flight is lost.
+    const focused = this.shadowRoot.activeElement;
+    const focusedId = focused?.id || null;
+    const selStart = focused?.selectionStart ?? null;
+    const selEnd = focused?.selectionEnd ?? null;
 
     const users = this._getUsers();
     const selectedUser = this._getSelectedUser();
@@ -510,6 +568,22 @@ class LockMasterCard extends HTMLElement {
 
     // Add event listeners after rendering
     this._attachEventListeners();
+    this._restoreFocus(focusedId, selStart, selEnd);
+  }
+
+  _restoreFocus(id, selStart, selEnd) {
+    if (!id) return;
+    const el = this.shadowRoot.getElementById(id);
+    if (!el) return;
+    el.focus();
+    if (selStart !== null && typeof el.setSelectionRange === 'function') {
+      // Not every input type supports selection ranges (number, email, ...).
+      try {
+        el.setSelectionRange(selStart, selEnd);
+      } catch (e) {
+        /* selection not supported on this input type - focus alone is enough */
+      }
+    }
   }
 
   _attachEventListeners() {
@@ -541,6 +615,19 @@ class LockMasterCard extends HTMLElement {
     if (pinInput) {
       pinInput.addEventListener('input', (e) => this._handleInputChange('pin', e.target.value));
     }
+
+    // Guard the text fields the same way the dropdown is guarded. _formDirty is
+    // only set once a keystroke has landed, so without these a state update
+    // arriving between focusing a field and typing the first character would
+    // re-render and steal focus - which is exactly the PIN box clearing itself.
+    [nameInput, emailInput, pinInput].forEach((el) => {
+      if (!el) return;
+      el.addEventListener('focus', () => this._startInteraction());
+      el.addEventListener('blur', () => {
+        // Delay so a click on Update/Delete registers before re-renders resume.
+        setTimeout(() => this._endInteraction(), 100);
+      });
+    });
 
     const updateBtn = this.shadowRoot.getElementById('btn-update');
     if (updateBtn) {
